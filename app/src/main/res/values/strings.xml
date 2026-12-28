@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Govee Light</string>
+    <string name="setup_title">Setup</string>
+    <string name="api_key_hint">Govee API key (cloud fallback)</string>
+    <string name="save_key">Save key</string>
+    <string name="lan_ip_hint">Optional LAN IP</string>
+    <string name="discover">Discover</string>
+    <string name="devices_title">Device</string>
+    <string name="no_device">No device selected</string>
+    <string name="controls_title">Controls</string>
+    <string name="power_on">On</string>
+    <string name="power_off">Off</string>
+    <string name="brightness">Brightness</string>
+    <string name="color">Color</string>
+    <string name="apply_color">Apply color</string>
+    <string name="kelvin">Color temperature</string>
+    <string name="apply_kelvin">Apply temperature</string>
+    <string name="refresh_state">Refresh state</string>
+    <string name="status_idle">Discover LAN devices, or enter an API key to list cloud devices.</string>
+    <string name="key_saved">API key saved on this device.</string>
+    <string name="need_device">Select a device first.</string>
+</resources>
