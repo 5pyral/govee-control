@@ -28,6 +28,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var deviceDetailText: TextView
     private lateinit var brightnessLabel: TextView
     private lateinit var brightnessSeek: SeekBar
+    private lateinit var colorHelpText: TextView
+    private lateinit var patternStatusText: TextView
+    private lateinit var segmentSection: View
+    private lateinit var segmentSpinner: Spinner
+    private lateinit var patternSpinner: Spinner
+    private lateinit var gradientRow: View
     private lateinit var redLabel: TextView
     private lateinit var greenLabel: TextView
     private lateinit var blueLabel: TextView
@@ -40,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private var devices: List<GoveeDevice> = emptyList()
     private var selected: GoveeDevice? = null
     private var suppressBrightness = false
+    private var loadedScenes: List<LightScene> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +59,12 @@ class MainActivity : AppCompatActivity() {
         deviceDetailText = findViewById(R.id.deviceDetailText)
         brightnessLabel = findViewById(R.id.brightnessLabel)
         brightnessSeek = findViewById(R.id.brightnessSeek)
+        colorHelpText = findViewById(R.id.colorHelpText)
+        patternStatusText = findViewById(R.id.patternStatusText)
+        segmentSection = findViewById(R.id.segmentSection)
+        segmentSpinner = findViewById(R.id.segmentSpinner)
+        patternSpinner = findViewById(R.id.patternSpinner)
+        gradientRow = findViewById(R.id.gradientRow)
         redLabel = findViewById(R.id.redLabel)
         greenLabel = findViewById(R.id.greenLabel)
         blueLabel = findViewById(R.id.blueLabel)
@@ -69,8 +82,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.discoverButton).setOnClickListener { discover() }
         findViewById<Button>(R.id.powerOnButton).setOnClickListener { setPower(true) }
         findViewById<Button>(R.id.powerOffButton).setOnClickListener { setPower(false) }
+        findViewById<Button>(R.id.dimButton).setOnClickListener { stepBrightness(-BRIGHTNESS_STEP) }
+        findViewById<Button>(R.id.brightButton).setOnClickListener { stepBrightness(BRIGHTNESS_STEP) }
         findViewById<Button>(R.id.applyColorButton).setOnClickListener { applyColor() }
+        findViewById<Button>(R.id.applySegmentColorButton).setOnClickListener { applySegmentColor() }
+        findViewById<Button>(R.id.applyManyColorsButton).setOnClickListener { applyManyColors() }
         findViewById<Button>(R.id.applyKelvinButton).setOnClickListener { applyKelvin() }
+        findViewById<Button>(R.id.waveButton).setOnClickListener { applyWave() }
+        findViewById<Button>(R.id.applyPatternButton).setOnClickListener { applySelectedPattern() }
+        findViewById<Button>(R.id.gradientOnButton).setOnClickListener { setGradient(true) }
+        findViewById<Button>(R.id.gradientOffButton).setOnClickListener { setGradient(false) }
         findViewById<Button>(R.id.refreshStateButton).setOnClickListener { refreshState() }
 
         bindSeekLabels()
@@ -88,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         val key = apiKeyInput.text.toString().trim()
         prefs().edit().putString(KEY_API, key).apply()
         setStatus(getString(R.string.key_saved))
+        selected?.let { loadPatterns(it) }
     }
 
     private fun discover() {
@@ -136,6 +158,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun currentBrightness(): Int = brightnessSeek.progress + 1
+
+    private fun stepBrightness(delta: Int) {
+        val device = requireDevice() ?: return
+        val min = device.brightnessMin.coerceAtLeast(1)
+        val max = device.brightnessMax.coerceAtMost(100)
+        val next = (currentBrightness() + delta).coerceIn(min, max)
+        suppressBrightness = true
+        brightnessSeek.progress = (next - 1).coerceIn(0, 99)
+        brightnessLabel.text = "Brightness $next%"
+        suppressBrightness = false
+        applyBrightness(next)
+    }
+
     private fun applyBrightness(value: Int) {
         val device = requireDevice() ?: return
         runControl("Brightness $value%") { path ->
@@ -159,6 +195,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applySegmentColor() {
+        val device = requireDevice() ?: return
+        if (!canUseCloudSegments(device)) {
+            setStatus(getString(R.string.color_help_lan))
+            applyColor()
+            return
+        }
+        val segments = selectedSegmentIds(device)
+        val r = redSeek.progress
+        val g = greenSeek.progress
+        val b = blueSeek.progress
+        runCloudOnly("Segment color rgb($r,$g,$b)") {
+            GoveeCloudClient(currentApiKey()).segmentColor(device, segments, r, g, b)
+        }
+    }
+
+    private fun applyManyColors() {
+        val device = requireDevice() ?: return
+        if (!canUseCloudSegments(device)) {
+            setStatus("This light or API applies one color at a time. Tap a color choice to apply it.")
+            return
+        }
+        val segments = device.segments.ifEmpty { (0..14).toList() }
+        val palette = COLOR_PRESETS.map { it.rgb }
+        runCloudOnly("Several segment colors") {
+            val client = GoveeCloudClient(currentApiKey())
+            palette.forEachIndexed { index, rgb ->
+                val ids = segments.filterIndexed { segmentIndex, _ -> segmentIndex % palette.size == index }
+                if (ids.isNotEmpty()) {
+                    client.segmentColor(device, ids, rgb.first, rgb.second, rgb.third)
+                    Thread.sleep(500)
+                }
+            }
+        }
+    }
+
     private fun applyKelvin() {
         val device = requireDevice() ?: return
         val kelvin = kelvinSeek.progress + 2000
@@ -167,6 +239,49 @@ class MainActivity : AppCompatActivity() {
                 Path.LAN -> lan.colorTemperature(device.lanIp!!, kelvin)
                 Path.CLOUD -> GoveeCloudClient(currentApiKey()).colorTemperature(device, kelvin)
             }
+        }
+    }
+
+    private fun applyWave() {
+        val device = requireDevice() ?: return
+        val wave = device.waveScene() ?: loadedScenes.firstOrNull { it.name.equals("Wave", true) }
+            ?: loadedScenes.firstOrNull { it.isWaveLike() }
+        if (wave == null) {
+            setStatus(patternUnavailableMessage(device))
+            return
+        }
+        applyScene(wave)
+    }
+
+    private fun applySelectedPattern() {
+        val device = requireDevice() ?: return
+        val scene = loadedScenes.getOrNull(patternSpinner.selectedItemPosition)
+        if (scene == null) {
+            setStatus(patternUnavailableMessage(device))
+            return
+        }
+        applyScene(scene)
+    }
+
+    private fun applyScene(scene: LightScene) {
+        val device = requireDevice() ?: return
+        if (!canUseCloud(device)) {
+            setStatus(patternUnavailableMessage(device))
+            return
+        }
+        runCloudOnly("Pattern ${scene.name}") {
+            GoveeCloudClient(currentApiKey()).applyScene(device, scene)
+        }
+    }
+
+    private fun setGradient(on: Boolean) {
+        val device = requireDevice() ?: return
+        if (!device.supportsGradient || !canUseCloud(device)) {
+            setStatus("Gradient is a documented cloud toggle. It is unavailable on the official LAN API.")
+            return
+        }
+        runCloudOnly("Gradient ${if (on) "on" else "off"}") {
+            GoveeCloudClient(currentApiKey()).gradient(device, on)
         }
     }
 
@@ -193,6 +308,19 @@ class MainActivity : AppCompatActivity() {
             try {
                 val path = sendWithFallback(device, action)
                 main.post { setStatus("$label sent via $path") }
+            } catch (error: Exception) {
+                main.post { setStatus("$label failed: ${error.message}") }
+            }
+        }
+    }
+
+    private fun runCloudOnly(label: String, action: () -> Unit) {
+        requireDevice() ?: return
+        setStatus("$label…")
+        io.execute {
+            try {
+                action()
+                main.post { setStatus("$label sent via cloud") }
             } catch (error: Exception) {
                 main.post { setStatus("$label failed: ${error.message}") }
             }
@@ -251,6 +379,11 @@ class MainActivity : AppCompatActivity() {
                     supportsBrightness = cloud.supportsBrightness,
                     supportsColor = cloud.supportsColor,
                     supportsColorTemp = cloud.supportsColorTemp,
+                    supportsSegments = cloud.supportsSegments,
+                    supportsScenes = cloud.supportsScenes,
+                    supportsGradient = cloud.supportsGradient,
+                    segments = cloud.segments,
+                    scenes = cloud.scenes,
                     brightnessMin = cloud.brightnessMin,
                     brightnessMax = cloud.brightnessMax,
                     kelvinMin = cloud.kelvinMin,
@@ -268,7 +401,10 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 selected = devices.getOrNull(position)
                 updateControlEnablement()
-                selected?.let { refreshState() }
+                selected?.let {
+                    refreshState()
+                    loadPatterns(it)
+                }
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {
@@ -282,15 +418,125 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadPatterns(device: GoveeDevice) {
+        loadedScenes = device.scenes
+        bindPatternSpinner(loadedScenes)
+        updatePatternStatus(device, loadedScenes, loading = canUseCloud(device))
+        if (!canUseCloud(device)) return
+        io.execute {
+            try {
+                val dynamic = GoveeCloudClient(currentApiKey()).listDynamicScenes(device)
+                val merged = mergeScenes(device.scenes, dynamic)
+                main.post {
+                    if (selected?.id != device.id) return@post
+                    loadedScenes = merged
+                    selected = selected?.copy(scenes = merged, supportsScenes = merged.isNotEmpty() || device.supportsScenes)
+                    devices = devices.map { if (normalizeId(it.id) == normalizeId(device.id)) selected!! else it }
+                    bindPatternSpinner(merged)
+                    updatePatternStatus(selected ?: device, merged, loading = false)
+                    updateControlEnablement()
+                }
+            } catch (error: Exception) {
+                main.post {
+                    if (selected?.id != device.id) return@post
+                    updatePatternStatus(device, device.scenes, loading = false, error = error.message)
+                    updateControlEnablement()
+                }
+            }
+        }
+    }
+
+    private fun mergeScenes(staticScenes: List<LightScene>, dynamicScenes: List<LightScene>): List<LightScene> {
+        val byName = linkedMapOf<String, LightScene>()
+        staticScenes.forEach { byName[it.name.lowercase()] = it }
+        dynamicScenes.forEach { byName[it.name.lowercase()] = it }
+        return byName.values.toList()
+    }
+
+    private fun bindPatternSpinner(scenes: List<LightScene>) {
+        val labels = if (scenes.isEmpty()) listOf(getString(R.string.no_patterns)) else scenes.map { it.name }
+        patternSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+        val waveIndex = scenes.indexOfFirst { it.name.equals("Wave", true) }.takeIf { it >= 0 }
+            ?: scenes.indexOfFirst { it.isWaveLike() }.takeIf { it >= 0 }
+        if (waveIndex != null) patternSpinner.setSelection(waveIndex)
+    }
+
+    private fun bindSegmentSpinner(device: GoveeDevice?) {
+        val labels = mutableListOf(getString(R.string.segment_all))
+        device?.segments?.forEach { labels += "Segment $it" }
+        segmentSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+    }
+
+    private fun selectedSegmentIds(device: GoveeDevice): List<Int> {
+        val ids = device.segments.ifEmpty { (0..14).toList() }
+        val position = segmentSpinner.selectedItemPosition
+        return if (position <= 0) ids else listOf(ids.getOrElse(position - 1) { ids.first() })
+    }
+
+    private fun updatePatternStatus(
+        device: GoveeDevice,
+        scenes: List<LightScene>,
+        loading: Boolean,
+        error: String? = null,
+    ) {
+        patternStatusText.text = when {
+            !device.cloud && device.prefersLan -> getString(R.string.pattern_lan_only)
+            device.cloud && currentApiKey().isBlank() -> getString(R.string.pattern_need_key)
+            loading -> "Loading official cloud scenes…"
+            error != null && scenes.isEmpty() -> "Could not load cloud scenes: $error"
+            scenes.isEmpty() -> getString(R.string.pattern_none)
+            scenes.none { it.name.equals("Wave", true) || it.isWaveLike() } ->
+                getString(R.string.pattern_no_wave) + " ${scenes.size} official scene(s) loaded."
+            else -> "${scenes.size} official scene(s) loaded. Wave uses the documented cloud lightScene command."
+        }
+    }
+
+    private fun patternUnavailableMessage(device: GoveeDevice): String = when {
+        !device.cloud && device.prefersLan -> getString(R.string.pattern_lan_only)
+        device.cloud && currentApiKey().isBlank() -> getString(R.string.pattern_need_key)
+        loadedScenes.none { it.name.equals("Wave", true) || it.isWaveLike() } && loadedScenes.isNotEmpty() ->
+            getString(R.string.pattern_no_wave)
+        else -> getString(R.string.pattern_none)
+    }
+
     private fun updateControlEnablement() {
         val device = selected
         val enabled = device != null
         findViewById<Button>(R.id.powerOnButton).isEnabled = enabled && device?.supportsPower != false
         findViewById<Button>(R.id.powerOffButton).isEnabled = enabled && device?.supportsPower != false
         brightnessSeek.isEnabled = enabled && device?.supportsBrightness != false
+        findViewById<Button>(R.id.dimButton).isEnabled = enabled && device?.supportsBrightness != false
+        findViewById<Button>(R.id.brightButton).isEnabled = enabled && device?.supportsBrightness != false
         findViewById<Button>(R.id.applyColorButton).isEnabled = enabled && device?.supportsColor != false
         findViewById<Button>(R.id.applyKelvinButton).isEnabled = enabled && device?.supportsColorTemp != false
         findViewById<Button>(R.id.refreshStateButton).isEnabled = enabled
+
+        val segmentsReady = device != null && canUseCloudSegments(device)
+        segmentSection.visibility = if (segmentsReady) View.VISIBLE else View.GONE
+        findViewById<Button>(R.id.applySegmentColorButton).isEnabled = segmentsReady
+        findViewById<Button>(R.id.applyManyColorsButton).isEnabled = segmentsReady
+        bindSegmentSpinner(device)
+
+        val patternsReady = device != null && canUseCloud(device) && loadedScenes.isNotEmpty()
+        val waveReady = patternsReady && (device?.waveScene() != null || loadedScenes.any { it.isWaveLike() })
+        findViewById<Button>(R.id.waveButton).isEnabled = waveReady || (device != null)
+        findViewById<Button>(R.id.applyPatternButton).isEnabled = patternsReady
+        patternSpinner.isEnabled = patternsReady
+        gradientRow.visibility = if (device?.supportsGradient == true && canUseCloud(device)) View.VISIBLE else View.GONE
+
+        colorHelpText.text = when {
+            device == null -> getString(R.string.color_help_default)
+            canUseCloudSegments(device) -> getString(R.string.color_help_segments)
+            device.prefersLan -> getString(R.string.color_help_lan)
+            else -> getString(R.string.color_help_default)
+        }
+        if (device != null) {
+            updatePatternStatus(device, loadedScenes, loading = false)
+        } else {
+            patternStatusText.text = getString(R.string.pattern_help_default)
+            bindPatternSpinner(emptyList())
+        }
+
         deviceDetailText.text = device?.let {
             val path = when {
                 it.prefersLan && it.cloud -> "Uses LAN ${it.lanIp}, cloud fallback"
@@ -354,31 +600,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun addPresets() {
         val row = findViewById<LinearLayout>(R.id.presetRow)
-        val presets = listOf(
-            Triple(255, 0, 0) to R.color.preset_red,
-            Triple(0, 180, 0) to R.color.preset_green,
-            Triple(0, 80, 255) to R.color.preset_blue,
-            Triple(255, 255, 255) to R.color.preset_white,
-            Triple(255, 180, 80) to R.color.preset_warm,
-            Triple(255, 120, 0) to R.color.preset_orange,
-            Triple(140, 0, 180) to R.color.preset_purple,
-            Triple(0, 180, 200) to R.color.preset_cyan,
-        )
         val size = (36 * resources.displayMetrics.density).toInt()
         val margin = (6 * resources.displayMetrics.density).toInt()
-        presets.forEach { (rgb, _) ->
+        COLOR_PRESETS.forEach { preset ->
             val swatch = View(this)
             val params = LinearLayout.LayoutParams(size, size).apply { marginEnd = margin }
             swatch.layoutParams = params
+            swatch.contentDescription = preset.name
             swatch.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(android.graphics.Color.rgb(rgb.first, rgb.second, rgb.third))
+                setColor(android.graphics.Color.rgb(preset.rgb.first, preset.rgb.second, preset.rgb.third))
                 setStroke((2 * resources.displayMetrics.density).toInt(), 0x66FFFFFF)
             }
             swatch.setOnClickListener {
-                redSeek.progress = rgb.first
-                greenSeek.progress = rgb.second
-                blueSeek.progress = rgb.third
+                redSeek.progress = preset.rgb.first
+                greenSeek.progress = preset.rgb.second
+                blueSeek.progress = preset.rgb.third
                 applyColor()
             }
             row.addView(swatch)
@@ -402,6 +639,12 @@ class MainActivity : AppCompatActivity() {
         return typed.ifBlank { prefs().getString(KEY_API, "").orEmpty() }
     }
 
+    private fun canUseCloud(device: GoveeDevice): Boolean =
+        device.cloud && currentApiKey().isNotBlank()
+
+    private fun canUseCloudSegments(device: GoveeDevice): Boolean =
+        canUseCloud(device) && device.supportsSegments
+
     private fun prefs() = getSharedPreferences("govee_light", MODE_PRIVATE)
 
     private fun setStatus(message: String) {
@@ -424,8 +667,23 @@ class MainActivity : AppCompatActivity() {
 
     private enum class Path { LAN, CLOUD }
 
+    private data class ColorPreset(val name: String, val rgb: Triple<Int, Int, Int>)
+
     companion object {
         private const val KEY_API = "api_key"
         private const val KEY_LAN_IP = "lan_ip"
+        private const val BRIGHTNESS_STEP = 10
+        private val COLOR_PRESETS = listOf(
+            ColorPreset("Red", Triple(255, 0, 0)),
+            ColorPreset("Orange", Triple(255, 120, 0)),
+            ColorPreset("Yellow", Triple(255, 220, 0)),
+            ColorPreset("Green", Triple(0, 180, 0)),
+            ColorPreset("Cyan", Triple(0, 180, 200)),
+            ColorPreset("Blue", Triple(0, 80, 255)),
+            ColorPreset("Purple", Triple(140, 0, 180)),
+            ColorPreset("Pink", Triple(236, 64, 122)),
+            ColorPreset("White", Triple(255, 255, 255)),
+            ColorPreset("Warm", Triple(255, 180, 80)),
+        )
     }
 }

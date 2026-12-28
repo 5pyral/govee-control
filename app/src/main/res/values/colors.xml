@@ -13,4 +13,6 @@
     <color name="preset_orange">#FFFB8C00</color>
     <color name="preset_purple">#FF8E24AA</color>
     <color name="preset_cyan">#FF00ACC1</color>
+    <color name="preset_yellow">#FFFDD835</color>
+    <color name="preset_pink">#FFEC407A</color>
 </resources>

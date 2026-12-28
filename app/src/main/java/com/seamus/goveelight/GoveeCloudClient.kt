@@ -14,6 +14,7 @@ import java.util.UUID
  * Docs: https://developer.govee.com/reference/get-you-devices
  *       https://developer.govee.com/reference/control-you-devices
  *       https://developer.govee.com/reference/get-devices-status
+ *       https://developer.govee.com/reference/get-light-scene
  *
  * Base: https://openapi.api.govee.com
  * Header: Govee-API-Key
@@ -81,6 +82,24 @@ class GoveeCloudClient(private val apiKey: String) {
         )
     }
 
+    fun listDynamicScenes(device: GoveeDevice): List<LightScene> {
+        val payload = JSONObject()
+            .put("sku", device.sku)
+            .put("device", device.id)
+        val body = request(
+            "POST",
+            "/router/api/v1/device/scenes",
+            JSONObject().put("requestId", UUID.randomUUID().toString()).put("payload", payload),
+        )
+        val root = JSONObject(body)
+        val code = root.optInt("code", 200)
+        if (code != 200) {
+            throw GoveeException(root.optString("msg", root.optString("message", "Cloud scene list failed ($code)")))
+        }
+        val capabilities = root.optJSONObject("payload")?.optJSONArray("capabilities") ?: JSONArray()
+        return parseScenes(capabilities, "lightScene")
+    }
+
     fun turn(device: GoveeDevice, on: Boolean) {
         control(device, "devices.capabilities.on_off", "powerSwitch", if (on) 1 else 0)
     }
@@ -91,10 +110,7 @@ class GoveeCloudClient(private val apiKey: String) {
     }
 
     fun color(device: GoveeDevice, red: Int, green: Int, blue: Int) {
-        val packed = ((red.coerceIn(0, 255) and 0xFF) shl 16) or
-            ((green.coerceIn(0, 255) and 0xFF) shl 8) or
-            (blue.coerceIn(0, 255) and 0xFF)
-        control(device, "devices.capabilities.color_setting", "colorRgb", packed)
+        control(device, "devices.capabilities.color_setting", "colorRgb", packRgb(red, green, blue))
     }
 
     fun colorTemperature(device: GoveeDevice, kelvin: Int) {
@@ -102,7 +118,23 @@ class GoveeCloudClient(private val apiKey: String) {
         control(device, "devices.capabilities.color_setting", "colorTemperatureK", clamped)
     }
 
-    private fun control(device: GoveeDevice, type: String, instance: String, value: Int) {
+    fun segmentColor(device: GoveeDevice, segments: List<Int>, red: Int, green: Int, blue: Int) {
+        if (segments.isEmpty()) throw GoveeException("No documented segments were selected.")
+        val value = JSONObject()
+            .put("segment", JSONArray(segments))
+            .put("rgb", packRgb(red, green, blue))
+        control(device, "devices.capabilities.segment_color_setting", "segmentedColorRgb", value)
+    }
+
+    fun applyScene(device: GoveeDevice, scene: LightScene) {
+        control(device, "devices.capabilities.dynamic_scene", scene.instance, scene.controlValue())
+    }
+
+    fun gradient(device: GoveeDevice, on: Boolean) {
+        control(device, "devices.capabilities.toggle", "gradientToggle", if (on) 1 else 0)
+    }
+
+    private fun control(device: GoveeDevice, type: String, instance: String, value: Any) {
         val capability = JSONObject()
             .put("type", type)
             .put("instance", instance)
@@ -133,10 +165,15 @@ class GoveeCloudClient(private val apiKey: String) {
         var brightness = false
         var color = false
         var colorTemp = false
+        var segments = false
+        var scenes = false
+        var gradient = false
+        var segmentIds = emptyList<Int>()
         var brightnessMin = 1
         var brightnessMax = 100
         var kelvinMin = 2000
         var kelvinMax = 9000
+        val staticScenes = mutableListOf<LightScene>()
         for (i in 0 until capabilities.length()) {
             val cap = capabilities.optJSONObject(i) ?: continue
             val capType = cap.optString("type")
@@ -156,6 +193,16 @@ class GoveeCloudClient(private val apiKey: String) {
                     kelvinMin = range?.optInt("min", 2000) ?: 2000
                     kelvinMax = range?.optInt("max", 9000) ?: 9000
                 }
+                capType == "devices.capabilities.segment_color_setting" && instance == "segmentedColorRgb" -> {
+                    segments = true
+                    segmentIds = parseSegmentIds(params)
+                }
+                capType == "devices.capabilities.dynamic_scene" &&
+                    (instance == "lightScene" || instance == "diyScene" || instance == "snapshot") -> {
+                    scenes = true
+                    staticScenes += parseSceneOptions(cap, instance)
+                }
+                capType == "devices.capabilities.toggle" && instance == "gradientToggle" -> gradient = true
             }
         }
         val isLight = type == "devices.types.light" || power || brightness || color
@@ -170,11 +217,77 @@ class GoveeCloudClient(private val apiKey: String) {
             supportsBrightness = brightness,
             supportsColor = color,
             supportsColorTemp = colorTemp,
+            supportsSegments = segments,
+            supportsScenes = scenes || staticScenes.isNotEmpty(),
+            supportsGradient = gradient,
+            segments = segmentIds,
+            scenes = staticScenes,
             brightnessMin = brightnessMin,
             brightnessMax = brightnessMax,
             kelvinMin = kelvinMin,
             kelvinMax = kelvinMax,
         )
+    }
+
+    private fun parseSegmentIds(params: JSONObject?): List<Int> {
+        val fields = params?.optJSONArray("fields") ?: return (0..14).toList()
+        for (i in 0 until fields.length()) {
+            val field = fields.optJSONObject(i) ?: continue
+            if (field.optString("fieldName") != "segment") continue
+            val options = field.optJSONArray("options")
+            if (options != null && options.length() > 0) {
+                val ids = mutableListOf<Int>()
+                for (j in 0 until options.length()) {
+                    val option = options.optJSONObject(j)
+                    val value = option?.opt("value") ?: options.opt(j)
+                    asInt(value)?.let { ids += it }
+                }
+                if (ids.isNotEmpty()) return ids
+            }
+            val elementRange = field.optJSONObject("elementRange")
+            if (elementRange != null) {
+                val min = elementRange.optInt("min", 0)
+                val max = elementRange.optInt("max", 14)
+                if (max >= min) return (min..max).toList()
+            }
+        }
+        return (0..14).toList()
+    }
+
+    private fun parseScenes(capabilities: JSONArray, defaultInstance: String): List<LightScene> {
+        val scenes = mutableListOf<LightScene>()
+        for (i in 0 until capabilities.length()) {
+            val cap = capabilities.optJSONObject(i) ?: continue
+            val instance = cap.optString("instance").ifBlank { defaultInstance }
+            if (cap.optString("type") != "devices.capabilities.dynamic_scene" &&
+                instance != defaultInstance
+            ) {
+                continue
+            }
+            scenes += parseSceneOptions(cap, instance)
+        }
+        return scenes
+    }
+
+    private fun parseSceneOptions(cap: JSONObject, instance: String): List<LightScene> {
+        val options = cap.optJSONObject("parameters")?.optJSONArray("options") ?: return emptyList()
+        val scenes = mutableListOf<LightScene>()
+        for (i in 0 until options.length()) {
+            val option = options.optJSONObject(i) ?: continue
+            val name = option.optString("name")
+            if (name.isBlank()) continue
+            when (val value = option.opt("value")) {
+                is JSONObject -> {
+                    val paramId = asInt(value.opt("paramId"))
+                    val sceneId = asInt(value.opt("id"))
+                    if (paramId != null && sceneId != null) {
+                        scenes += LightScene(name = name, instance = instance, paramId = paramId, sceneId = sceneId)
+                    }
+                }
+                else -> asInt(value)?.let { scenes += LightScene(name = name, instance = instance, intValue = it) }
+            }
+        }
+        return scenes
     }
 
     private fun request(method: String, path: String, json: JSONObject?): String {
@@ -219,5 +332,10 @@ class GoveeCloudClient(private val apiKey: String) {
 
     companion object {
         const val BASE = "https://openapi.api.govee.com"
+
+        fun packRgb(red: Int, green: Int, blue: Int): Int =
+            ((red.coerceIn(0, 255) and 0xFF) shl 16) or
+                ((green.coerceIn(0, 255) and 0xFF) shl 8) or
+                (blue.coerceIn(0, 255) and 0xFF)
     }
 }
